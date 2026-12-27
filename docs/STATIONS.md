@@ -2,8 +2,10 @@
 
 ## Directory Layout
 
+`<VISE folder>` is the launcher directory containing `vise_core.dll` and `plugins\` (for example, your Tequila / Tequila Native or VODKA runtime folder).
+
 ```text
-<VISE native>\
+<VISE folder>\
   plugins\
     Mikanitt-VI-Custom-Stations.asi
   VICustomStations\
