@@ -16,19 +16,8 @@ Supported audio formats: `.mp3`, `.wav`, `.flac`, `.ogg`, `.m4a`, `.aac`, `.mp4`
 
 ## Installation
 
-### Installer
-
-1. Extract the release archive.
-2. Run `install-Mikanitt-VI-Custom-Stations.bat`.
-3. Confirm or enter your launcher's VISE folder path (the directory containing `vise_core.dll`).
-
-The installer copies `Mikanitt-VI-Custom-Stations.asi` into `plugins\` and creates the default `Kanitt-VI-Radio` layout under `VICustomStations\`.
-
-### Manual
-
-1. Copy `Mikanitt-VI-Custom-Stations.asi` to `<VISE folder>\plugins\`.
-2. Create `<VISE folder>\VICustomStations\stations\Kanitt-VI-Radio\songs\`.
-3. Add a `metadata.json` (and optional `logo.png`) in `<VISE folder>\VICustomStations\stations\Kanitt-VI-Radio\`.
+1. Extract the release archive directly into your launcher's VISE folder (the directory containing `vise_core.dll` and `plugins\`).
+2. Confirm that `Mikanitt-VI-Custom-Stations.asi` is inside `plugins\` and `VICustomStations\stations\Kanitt-VI-Radio\` exists next to `plugins\`.
 
 ## Quick Start
 
@@ -42,3 +31,7 @@ Track titles and artists are read from file tags, or parsed from filenames forma
 
 - [Multi-Station Setup, Bumpers, Ads, and Config](docs/STATIONS.md)
 - [Base-Game Radio Merging and Station IDs](docs/MERGING.md)
+
+## License
+
+Licensed under the [PolyForm Strict License 1.0.0](LICENSE) (source-available for personal/noncommercial use; redistribution, modification, and derivative works are not permitted). Third-party libraries under `third_party/` remain subject to their respective licenses.
