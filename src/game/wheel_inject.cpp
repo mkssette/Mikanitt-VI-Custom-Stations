@@ -9,6 +9,7 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <unordered_set>
 
 namespace mikavistation::game::wheel {
 
@@ -490,6 +491,58 @@ int index_of_ptr(uintptr_t station_ptr) noexcept {
         if (g_stations[i] == station_ptr) return i;
     }
     return -1;
+}
+
+std::vector<StockStation> enumerate_stock_stations() {
+    std::vector<StockStation> out;
+    uintptr_t radio = get_radio_obj();
+    if (!radio) return out;
+
+    uint32_t count = 0;
+    uint32_t wheel = 0;
+    if (!seh_read_u32(radio + kOffCount, count) || !seh_read_u32(radio + kOffWheel, wheel)) {
+        return out;
+    }
+    if (count == 0 || count > 256) return out;
+
+    uint64_t tab = 0;
+    uint16_t tab_cnt = 0;
+    bool has_tab = seh_read_u64(radio + kOffTab, tab) &&
+                   seh_read_u16(radio + kOffTabCnt, tab_cnt) &&
+                   tab >= 0x10000ull && tab_cnt <= 1024;
+
+    auto find_label = [&](uint32_t st_hash) noexcept -> uint32_t {
+        if (!has_tab) return st_hash;
+        for (uint16_t i = 0; i < tab_cnt; ++i) {
+            uint32_t h = 0;
+            uintptr_t entry = static_cast<uintptr_t>(tab + i * 0x18u);
+            if (seh_read_u32(entry, h) && h == st_hash) {
+                uint32_t lbl = 0;
+                if (seh_read_u32(entry + 4, lbl) && lbl != 0) return lbl;
+                return st_hash;
+            }
+        }
+        return st_hash;
+    };
+
+    std::unordered_set<uint32_t> seen;
+    out.reserve(wheel);
+    for (uint32_t i = 0; i < count; ++i) {
+        uint64_t s = 0;
+        if (!seh_read_u64(radio + kOffList + i * 8u, s) || s < 0x10000ull) continue;
+        uintptr_t ptr = static_cast<uintptr_t>(s);
+        if (index_of_ptr(ptr) >= 0) continue;
+        uint32_t h = station_hash(ptr);
+        if (h == 0 || !seen.insert(h).second) continue;
+
+        StockStation info;
+        info.ptr = ptr;
+        info.hash = h;
+        info.label_hash = find_label(h);
+        info.on_wheel = (i < wheel);
+        out.push_back(info);
+    }
+    return out;
 }
 
 }

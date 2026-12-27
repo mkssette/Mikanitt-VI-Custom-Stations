@@ -1,3 +1,4 @@
+#include "core/hash_utils.hpp"
 #include "core/station_loader.hpp"
 #include "core/utf_utils.hpp"
 
@@ -26,9 +27,11 @@
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -43,6 +46,9 @@ std::unique_ptr<mikavistation::audio::RadioManager> g_manager;
 std::filesystem::path g_data_root;
 bool g_hooks_ready = false;
 bool g_hooks_failed = false;
+bool g_merges_bound = false;
+int g_merge_bind_attempts = 0;
+double g_merge_bind_timer = 0.0;
 double g_genre_timer = 0.0;
 double g_song_sync_timer = 0.0;
 double g_pause_stall_sec = 0.0;
@@ -105,12 +111,118 @@ int32_t get_game_timer() noexcept {
     return call.return_i32();
 }
 
-bool is_ped_on_phone(vise::NativeHandle ped) noexcept {
-    if (!ped.valid()) return false;
+float get_track_time_remaining(uint32_t station_hash) noexcept {
+    if (station_hash == 0) return -1.0f;
     vise::NativeCall call;
-    call.push_handle(ped);
-    if (!invoke_native(vise::natives::PED::IS_PED_RUNNING_MOBILE_PHONE_TASK, call)) return false;
-    return call.return_bool();
+    call.push_u32(station_hash);
+    if (!invoke_native(vise::natives::AUDIO::_GET_CURRENT_TRACK_TIME_REMAINING, call)) return -1.0f;
+    return call.return_f32();
+}
+
+void skip_station_forward(uint32_t station_hash, float seconds) noexcept {
+    if (station_hash == 0 || seconds <= 0.0f) return;
+    vise::NativeCall call;
+    call.push_u32(station_hash);
+    call.push_f32(seconds);
+    invoke_native(vise::natives::AUDIO::_SKIP_RADIO_STATION_FORWARD, call);
+}
+
+void on_merged_voice_event(int feed_index, bool started) {
+    if (!g_manager) return;
+    if (started) {
+        g_manager->trigger_merged_slot(feed_index);
+    } else {
+        g_manager->end_merged_slot(feed_index);
+    }
+}
+
+uint32_t parse_hex_hash(std::string_view text) noexcept {
+    if (text.size() <= 2 || text[0] != '0' || (text[1] != 'x' && text[1] != 'X')) return 0;
+    char* end = nullptr;
+    unsigned long v = std::strtoul(std::string(text).c_str() + 2, &end, 16);
+    if (!end || *end != '\0') return 0;
+    return static_cast<uint32_t>(v);
+}
+
+void try_bind_merged_stations(bool final_try) {
+    if (g_merges_bound || !g_manager) return;
+
+    auto stocks = mikavistation::game::wheel::enumerate_stock_stations();
+    if (stocks.empty()) return;
+
+    std::vector<mikavistation::core::StockStationInfo> manifest;
+    manifest.reserve(stocks.size());
+    int named_wheel = 0;
+    int total_wheel = 0;
+    for (const auto& st : stocks) {
+        std::string resolved = mikavistation::game::metadata::lookup_game_text(st.label_hash);
+        if (st.on_wheel) {
+            ++total_wheel;
+            if (!resolved.empty()) ++named_wheel;
+            manifest.push_back({st.hash, st.label_hash, resolved});
+        }
+    }
+
+    if (!final_try && total_wheel > 0 && named_wheel == 0) {
+        return;
+    }
+
+    mikavistation::core::write_stock_stations_manifest(g_data_root, manifest);
+
+    const auto& merged = g_manager->merged_configs();
+    std::vector<mikavistation::game::native_audio::MergedBinding> bindings;
+    int base_slot = g_manager->station_count();
+
+    for (size_t i = 0; i < merged.size(); ++i) {
+        const auto& cfg = merged[i];
+        if (cfg.tracks.empty()) continue;
+
+        uint32_t hex_h = parse_hex_hash(cfg.target_station);
+        uint32_t joaat_h = mikavistation::core::joaat32(cfg.target_station);
+        std::string target_lower = mikavistation::core::ascii_lower(cfg.target_station);
+
+        const mikavistation::game::wheel::StockStation* found = nullptr;
+        std::string found_name;
+        for (const auto& st : stocks) {
+            if ((hex_h != 0 && (st.hash == hex_h || st.label_hash == hex_h)) ||
+                st.hash == joaat_h || st.label_hash == joaat_h) {
+                found = &st;
+                found_name = mikavistation::game::metadata::lookup_game_text(st.label_hash);
+                break;
+            }
+            std::string nm = mikavistation::game::metadata::lookup_game_text(st.label_hash);
+            if (!nm.empty() && mikavistation::core::ascii_lower(nm) == target_lower) {
+                found = &st;
+                found_name = nm;
+                break;
+            }
+        }
+
+        if (!found) {
+            log_printf("merge target not found: '%s' (see VICustomStations/stock_stations.json)", cfg.target_station.c_str());
+            continue;
+        }
+
+        int feed_idx = base_slot + static_cast<int>(i);
+        g_manager->bind_merged_station(static_cast<int>(i), found->hash);
+        mikavistation::game::metadata::register_merged_station(feed_idx, found->hash);
+
+        mikavistation::game::native_audio::MergedBinding b;
+        b.feed_index = feed_idx;
+        b.station_ptr = found->ptr;
+        b.station_hash = found->hash;
+        b.merge_chance = cfg.merge_chance;
+        bindings.push_back(b);
+
+        log_printf("merged %zu tracks into '%s' (0x%08X, chance=%d%%)",
+                   cfg.tracks.size(),
+                   found_name.empty() ? cfg.target_station.c_str() : found_name.c_str(),
+                   found->hash,
+                   cfg.merge_chance);
+    }
+
+    mikavistation::game::native_audio::register_merged_bindings(bindings, &on_merged_voice_event);
+    g_merges_bound = true;
 }
 
 std::filesystem::path self_module_path() {
@@ -148,19 +260,22 @@ void try_install_game_hooks() {
     }
 
     const auto& locals = g_manager->local_configs();
-    if (locals.empty()) {
+    const auto& merged = g_manager->merged_configs();
+    if (locals.empty() && merged.empty()) {
         g_hooks_ready = true;
-        log_printf("no active local stations in VICustomStations/stations");
+        log_printf("no active stations or merges in VICustomStations");
         return;
     }
 
     // Window hook first so wheel_inject_stations knows whether 112 or 30 wheel slots are available.
-    mikavistation::game::wheel::install_window_hook(&log_printf);
+    if (!locals.empty()) {
+        mikavistation::game::wheel::install_window_hook(&log_printf);
+    }
 
     bool ok_meta = mikavistation::game::metadata::install(locals, &log_printf);
     bool ok_audio = mikavistation::game::native_audio::install(g_bus.get(), &log_printf);
-    bool ok_wheel = mikavistation::game::wheel::inject_stations(locals, &log_printf);
-    bool ok_world = mikavistation::game::world_mix::install(locals, g_manager->global_config().world_mix_enabled, &log_printf);
+    bool ok_wheel = locals.empty() ? true : mikavistation::game::wheel::inject_stations(locals, &log_printf);
+    bool ok_world = locals.empty() ? true : mikavistation::game::world_mix::install(locals, g_manager->global_config().world_mix_enabled, &log_printf);
 
     if (!ok_meta || !ok_audio || !ok_wheel) {
         g_hooks_failed = true;
@@ -169,11 +284,15 @@ void try_install_game_hooks() {
         return;
     }
 
-    mikavistation::ui::logos::prepare(locals, &log_printf);
+    if (!locals.empty()) {
+        mikavistation::ui::logos::prepare(locals, &log_printf);
+    }
+    try_bind_merged_stations(false);
     g_manager->start_worker();
     g_hooks_ready = true;
-    log_printf("ready: %d local stations active (%zu streaming on standby)",
+    log_printf("ready: %d local stations, %zu merges active (%zu streaming on standby)",
                mikavistation::game::wheel::injected_count(),
+               merged.size(),
                g_manager->streaming_configs().size());
 }
 
@@ -182,13 +301,28 @@ void sync_now_playing_labels(double dt) {
     if (g_song_sync_timer < 0.25 || !g_manager) return;
     g_song_sync_timer = 0.0;
 
-    int count = std::min(g_manager->station_count(), mikavistation::game::wheel::injected_count());
-    for (int i = 0; i < count; ++i) {
+    int standalone_count = std::min(g_manager->station_count(), mikavistation::game::wheel::injected_count());
+    for (int i = 0; i < standalone_count; ++i) {
         mikavistation::audio::StationSnapshot snap = g_manager->snapshot(i);
-        std::string key = snap.current_title + "\x1F" + snap.current_artist;
+        std::string title = (!snap.is_interstitial && snap.current_title.empty()) ? snap.name : snap.current_title;
+        std::string key = (snap.is_interstitial ? "1\x1F" : "0\x1F") + title + "\x1F" + snap.current_artist;
         if (key != g_last_song_key[i]) {
             g_last_song_key[i] = key;
-            std::string title = snap.current_title.empty() ? snap.name : snap.current_title;
+            mikavistation::game::metadata::set_now_playing(i, title, snap.current_artist);
+        }
+    }
+
+    int base_slot = g_manager->station_count();
+    int total_feeds = g_manager->total_feed_count();
+    for (int i = base_slot; i < total_feeds; ++i) {
+        bool audible = mikavistation::game::native_audio::is_merged_audible(i);
+        mikavistation::game::metadata::set_merged_override_active(i, audible);
+        if (!audible) continue;
+        mikavistation::audio::StationSnapshot snap = g_manager->snapshot(i);
+        std::string title = snap.current_title;
+        std::string key = (snap.is_interstitial ? "1\x1F" : "0\x1F") + title + "\x1F" + snap.current_artist;
+        if (key != g_last_song_key[i]) {
+            g_last_song_key[i] = key;
             mikavistation::game::metadata::set_now_playing(i, title, snap.current_artist);
         }
     }
@@ -202,12 +336,28 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
 
     if (g_hooks_ready) {
         mikavistation::game::native_audio::tick();
-        mikavistation::ui::logos::tick(dt_seconds, &log_printf);
-
-        g_genre_timer += dt_seconds;
-        if (g_genre_timer >= 2.0) {
-            g_genre_timer = 0.0;
-            mikavistation::game::wheel::keep_genres(g_manager->local_configs(), &log_printf);
+        if (g_manager->station_count() > 0) {
+            mikavistation::ui::logos::tick(dt_seconds, &log_printf);
+            g_genre_timer += dt_seconds;
+            if (g_genre_timer >= 2.0) {
+                g_genre_timer = 0.0;
+                mikavistation::game::wheel::keep_genres(g_manager->local_configs(), &log_printf);
+            }
+        }
+        if (!g_merges_bound) {
+            g_merge_bind_timer += dt_seconds;
+            if (g_merge_bind_timer >= 1.0) {
+                g_merge_bind_timer = 0.0;
+                ++g_merge_bind_attempts;
+                try_bind_merged_stations(g_merge_bind_attempts >= 8);
+            }
+        }
+        uint32_t skip_hash = mikavistation::game::native_audio::pop_merged_skip_request();
+        if (skip_hash != 0) {
+            float left = get_track_time_remaining(skip_hash);
+            if (left > 0.0f && left < 7200.0f) {
+                skip_station_forward(skip_hash, left + 0.2f);
+            }
         }
         sync_now_playing_labels(dt_seconds);
     }
@@ -220,7 +370,6 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
     mikavistation::game::metadata::track_player_vehicle(veh.lo, veh.hi, active_idx);
     g_last_active_station = active_idx;
 
-    // Hold playback when game timer stalls (pause/loading), pause HUD is visible, or player is on phone.
     int32_t gt = get_game_timer();
     if (gt >= 0) {
         if (gt == g_last_game_timer) {
@@ -231,8 +380,7 @@ void VISE_CALL on_tick(void*, double dt_seconds) {
         }
     }
     bool paused = (g_pause_stall_sec > 0.15) ||
-                  (mikavistation::game::query_pause_hud() == mikavistation::game::HudVisibility::Shown) ||
-                  is_ped_on_phone(ped);
+                  (mikavistation::game::query_pause_hud() == mikavistation::game::HudVisibility::Shown);
     g_manager->set_global_hold(paused);
 }
 
@@ -305,5 +453,7 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
     g_bus.reset();
     g_hooks_ready = false;
     g_hooks_failed = false;
+    g_merges_bound = false;
+    g_merge_bind_attempts = 0;
     g_host = nullptr;
 }

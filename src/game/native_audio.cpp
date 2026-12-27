@@ -33,6 +33,7 @@ constexpr uintptr_t kIdRefRva = 0x4DD3330;       // audio metadata id -> (chunk 
 constexpr uintptr_t kRefRecRva = 0x4DD3390;      // audio metadata ref -> record ptr (0xFE chunk = ours)
 constexpr uintptr_t kIdRecRva = 0x4E7E150;       // audio metadata id -> record ptr
 constexpr uintptr_t kBagCheckRva = 0xD6AEB0;     // station category shuffle-bag check (+0x3D0)
+constexpr uintptr_t kStoreRva = 0x4DDB100;
 constexpr uintptr_t kAllocRva = 0x4F97130;       // 16-byte aligned game heap alloc (freed by engine station clear 0x2430EE0)
 
 constexpr uint8_t kVoiceStartPro[12] = {0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x68, 0x8B, 0x81, 0x14, 0x01};
@@ -45,6 +46,7 @@ constexpr uint8_t kIdRefPro[12] = {0x56, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x89, 0xD
 constexpr uint8_t kRefRecPro[12] = {0x8D, 0x42, 0x02, 0x83, 0xF8, 0x03, 0x73, 0x03, 0x31, 0xC0, 0xC3, 0x0F};
 constexpr uint8_t kIdRecPro[12] = {0x56, 0x48, 0x83, 0xEC, 0x40, 0x44, 0x88, 0x4C, 0x24, 0x28, 0x44, 0x89};
 constexpr uint8_t kBagCheckPro[12] = {0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x38, 0x48, 0x85, 0xD2};
+constexpr uint8_t kStorePro[12] = {0x48, 0x63, 0xC1, 0x48, 0x8D, 0x15, 0x96, 0x32, 0x87, 0x02, 0x48, 0x8B};
 constexpr uint8_t kAllocPro[12] = {0xBA, 0x10, 0x00, 0x00, 0x00, 0xE9, 0x36, 0x50, 0xE0, 0xFF, 0xCC, 0xCC};
 
 // Synthetic audio metadata ranges (chunk 0xFE refs, store 2 IDs) so custom stations never collide with stock assets.
@@ -76,6 +78,7 @@ using TrackStartFn = uint64_t(__fastcall*)(void* player, uint64_t sound_id, uint
 using VoiceStartFn = uint64_t(__fastcall*)(void* voice, void* a2, void* a3, void* a4);
 using RingWriteFn = uint32_t(__fastcall*)(void* ring, const void* data, uint32_t bytes, uint32_t section, uint8_t commit);
 using Fn4 = uint64_t(__fastcall*)(void* dec, void* a2, void* a3, void* a4);
+using StoreFn = void*(__fastcall*)(int store_idx);
 using AllocFn = uint8_t*(__fastcall*)(size_t n);
 
 struct StationIds {
@@ -97,6 +100,19 @@ struct ActiveVoice {
     uint64_t cursor = 0;
     uint32_t total = 0;
     bool primed = false;
+    bool is_merged = false;
+    uint32_t stock_hash = 0;
+    bool eof_signaled = false;
+    uint64_t eof_ms = 0;
+    bool skip_sent = false;
+};
+
+struct PendingMerged {
+    uint16_t song_id = 0;
+    int feed_index = -1;
+    uint32_t stock_hash = 0;
+    int merge_chance = 0;
+    uint64_t ts_ms = 0;
 };
 
 struct alignas(16) CacheBlock {
@@ -117,7 +133,18 @@ BagCheckFn g_orig_bag_check = nullptr;
 TrackStartFn g_orig_track_start = nullptr;
 VoiceStartFn g_orig_voice_start = nullptr;
 RingWriteFn g_ring_write = nullptr;
+StoreFn g_store_fn = nullptr;
 AllocFn g_game_alloc = nullptr;
+
+std::mutex g_merged_mutex;
+std::array<MergedBinding, core::kMaxCustomStations> g_merged_bindings{};
+std::atomic<int> g_merged_count{0};
+MergedEventFn g_merged_event = nullptr;
+std::array<PendingMerged, 32> g_pending_merged{};
+size_t g_pending_pos = 0;
+std::array<std::atomic<bool>, core::kMaxCustomStations> g_merged_audible{};
+std::atomic<uint32_t> g_pending_skip_hash{0};
+std::atomic<uint32_t> g_merge_rng{0x9E3779B9u};
 
 uint64_t g_my_dec_vt[64]{};
 Fn4 g_orig_dec_dtor = nullptr;
@@ -531,20 +558,118 @@ void* __fastcall detour_bag_check(void* station, uint8_t* track) {
     return g_orig_bag_check(station, track);
 }
 
+uintptr_t station_ptr_of_player(void* player) noexcept {
+    if (!player) return 0;
+    uintptr_t base = current_game_base();
+    if (!base) return 0;
+    uintptr_t p = reinterpret_cast<uintptr_t>(player);
+    uint64_t vt = 0;
+    if (!seh_read_u64(p, vt) || vt != static_cast<uint64_t>(base + kPlayerVtRva)) return 0;
+    uint64_t slot = 0;
+    if (!seh_read_u64(p + 0x78, slot) || slot < 0x10000ull) return 0;
+    uint64_t st = 0;
+    if (!seh_read_u64(static_cast<uintptr_t>(slot), st) || st < 0x10000ull) return 0;
+    return static_cast<uintptr_t>(st);
+}
+
+uint16_t resolve_song_id_from_sound(uint32_t sound_id) noexcept {
+    if (!g_orig_id_ref || !g_orig_ref_rec || !g_store_fn || sound_id == 0) return 0;
+    uint32_t ref = 0xFFFFFFFFu;
+    g_orig_id_ref(sound_id, &ref);
+    if (ref == 0xFFFFFFFFu || ref == 0xFFFFFFFEu || (ref >> 24) == 0xFEu) return 0;
+    void* store = g_store_fn(1);
+    if (!store) return 0;
+    uint8_t* rec = g_orig_ref_rec(store, ref);
+    if (!rec) return 0;
+
+    uint8_t buf[0x20]{};
+    if (!seh_read(reinterpret_cast<uintptr_t>(rec), buf, sizeof(buf))) return 0;
+    if (buf[0] == 0x08 && buf[0x19] == 0x0C) {
+        uint16_t song = 0;
+        std::memcpy(&song, buf + 0x1B, 2);
+        return song;
+    }
+    if (buf[0] == 0x08 && buf[0x13] == 0x0C && buf[0x14] >= 1) {
+        uint32_t wave_id = 0;
+        std::memcpy(&wave_id, buf + 0x15, 4);
+        if (wave_id != 0) {
+            uint32_t wref = 0xFFFFFFFFu;
+            g_orig_id_ref(wave_id, &wref);
+            if (wref != 0xFFFFFFFFu && wref != 0xFFFFFFFEu && (wref >> 24) != 0xFEu) {
+                uint8_t* wrec = g_orig_ref_rec(store, wref);
+                uint8_t wbuf[8]{};
+                if (wrec && seh_read(reinterpret_cast<uintptr_t>(wrec), wbuf, sizeof(wbuf)) && wbuf[0] == 0x0C) {
+                    uint16_t song = 0;
+                    std::memcpy(&song, wbuf + 2, 2);
+                    return song;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+uint32_t next_merge_rand() noexcept {
+    uint32_t x = g_merge_rng.load(std::memory_order_relaxed);
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    g_merge_rng.store(x, std::memory_order_relaxed);
+    return x;
+}
+
 uint64_t __fastcall detour_track_start(
     void* player, uint64_t sound_id, uint64_t a3, uint64_t a4,
     uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8) {
+    if (g_merged_count.load(std::memory_order_acquire) > 0 && player) {
+        uintptr_t st_ptr = station_ptr_of_player(player);
+        if (st_ptr) {
+            MergedBinding matched{};
+            {
+                std::lock_guard lock(g_merged_mutex);
+                int n = g_merged_count.load(std::memory_order_relaxed);
+                for (int i = 0; i < n; ++i) {
+                    if (g_merged_bindings[i].station_ptr == st_ptr) {
+                        matched = g_merged_bindings[i];
+                        break;
+                    }
+                }
+            }
+            if (matched.feed_index >= 0 && matched.merge_chance > 0) {
+                uint16_t sid = resolve_song_id_from_sound(static_cast<uint32_t>(sound_id));
+                if (sid != 0) {
+                    std::lock_guard lock(g_merged_mutex);
+                    PendingMerged& slot = g_pending_merged[g_pending_pos++ & 31u];
+                    slot.song_id = sid;
+                    slot.feed_index = matched.feed_index;
+                    slot.stock_hash = matched.station_hash;
+                    slot.merge_chance = matched.merge_chance;
+                    slot.ts_ms = GetTickCount64();
+                }
+            }
+        }
+    }
     return g_orig_track_start(player, sound_id, a3, a4, a5, a6, a7, a8);
 }
 
 uint64_t __fastcall detour_dec_dtor(void* dec, void* a2, void* a3, void* a4) {
+    bool was_merged = false;
+    int merged_st = -1;
     {
         std::lock_guard lock(g_voices_mutex);
         for (auto& v : g_voices) {
             if (v.dec == dec) {
+                was_merged = v.is_merged;
+                merged_st = v.station;
                 v = ActiveVoice{};
                 break;
             }
+        }
+    }
+    if (was_merged && merged_st >= 0 && merged_st < core::kMaxCustomStations) {
+        g_merged_audible[merged_st].store(false, std::memory_order_release);
+        if (g_merged_event) {
+            g_merged_event(merged_st, false);
         }
     }
     return g_orig_dec_dtor(dec, a2, a3, a4);
@@ -558,6 +683,11 @@ uint64_t __fastcall detour_dec_pump(void* dec, void*, void*, void*) {
     uint64_t cursor = 0;
     uint32_t total = 0;
     bool primed = false;
+    bool is_merged = false;
+    uint32_t stock_hash = 0;
+    bool eof_signaled = false;
+    uint64_t eof_ms = 0;
+    bool skip_sent = false;
 
     {
         std::lock_guard lock(g_voices_mutex);
@@ -568,6 +698,11 @@ uint64_t __fastcall detour_dec_pump(void* dec, void*, void*, void*) {
                 cursor = v.cursor;
                 total = v.total;
                 primed = v.primed;
+                is_merged = v.is_merged;
+                stock_hash = v.stock_hash;
+                eof_signaled = v.eof_signaled;
+                eof_ms = v.eof_ms;
+                skip_sent = v.skip_sent;
                 break;
             }
         }
@@ -576,15 +711,35 @@ uint64_t __fastcall detour_dec_pump(void* dec, void*, void*, void*) {
 
     g_bus->note_heard(st);
 
+    bool merged_done = is_merged && g_bus->is_eof(st) && (!primed || g_bus->reader_ahead(st, cursor) <= 0);
+
     // Wrap voice sample cursor (+0xAC) by a whole block multiple (0x2CA600) before end-of-song so the stream never stops.
     if (voice && total > 96000u * 40u) {
-        uint32_t ac = 0;
-        if (seh_read_u32(reinterpret_cast<uintptr_t>(voice) + 0xAC, ac) &&
-            ac + 96000u * 20u >= total) {
-            uint32_t half = ((total / 2u) / 0x2CA600u) * 0x2CA600u;
-            if (half > 0 && ac >= half) {
-                uint32_t wrapped = ac - half;
-                seh_write(reinterpret_cast<uintptr_t>(voice) + 0xAC, &wrapped, 4);
+        if (merged_done) {
+            seh_write(reinterpret_cast<uintptr_t>(voice) + 0xAC, &total, 4);
+            uint64_t now = GetTickCount64();
+            if (!eof_signaled) {
+                eof_signaled = true;
+                eof_ms = now;
+            } else if (!skip_sent && stock_hash != 0 && now >= eof_ms && (now - eof_ms) >= 1200ull) {
+                skip_sent = true;
+                g_pending_skip_hash.store(stock_hash, std::memory_order_release);
+            }
+        } else {
+            uint32_t ac = 0;
+            uint32_t margin = is_merged ? (96000u * 15u) : (96000u * 20u);
+            if (seh_read_u32(reinterpret_cast<uintptr_t>(voice) + 0xAC, ac) &&
+                ac + margin >= total) {
+                uint32_t wrapped = 0;
+                if (is_merged) {
+                    wrapped = total >> 2;
+                } else {
+                    uint32_t half = ((total / 2u) / 0x2CA600u) * 0x2CA600u;
+                    wrapped = (half > 0 && ac >= half) ? (ac - half) : ac;
+                }
+                if (wrapped < ac) {
+                    seh_write(reinterpret_cast<uintptr_t>(voice) + 0xAC, &wrapped, 4);
+                }
             }
         }
     }
@@ -617,11 +772,17 @@ uint64_t __fastcall detour_dec_pump(void* dec, void*, void*, void*) {
     long long ahead = g_bus->reader_ahead(st, cursor);
     int16_t pcm[0x5A00 / 2]{};
     size_t got = 0;
-    if (ahead >= kFloorFrames) {
-        got = g_bus->peek(st, &cursor, pcm, max_frames);
+    if (!merged_done) {
+        bool allow_drain = is_merged && g_bus->is_eof(st) && ahead > 0;
+        if (ahead >= kFloorFrames || allow_drain) {
+            got = g_bus->peek(st, &cursor, pcm, max_frames);
+        }
     }
 
     if (got > 0) {
+        if (is_merged) {
+            g_merged_audible[st].store(true, std::memory_order_release);
+        }
         g_ring_write(reinterpret_cast<void*>(ring), pcm, static_cast<uint32_t>(got * 4), 0, 1);
     } else {
         size_t silent_frames = std::min<size_t>(max_frames, 1024);
@@ -634,6 +795,9 @@ uint64_t __fastcall detour_dec_pump(void* dec, void*, void*, void*) {
             if (v.dec == dec) {
                 v.cursor = cursor;
                 v.primed = primed;
+                v.eof_signaled = eof_signaled;
+                v.eof_ms = eof_ms;
+                v.skip_sent = skip_sent;
                 break;
             }
         }
@@ -663,8 +827,60 @@ void hijack_voice_if_ours(void* voice) {
 
     uint32_t song = 0;
     if (!seh_read_u32(static_cast<uintptr_t>(hb + 4), song)) return;
-    if (song < kSongBase || song >= kSongBase + static_cast<uint32_t>(core::kMaxCustomStations)) return;
-    int st_idx = static_cast<int>(song - kSongBase);
+
+    uint32_t total = 0;
+    uint64_t hdr = 0;
+    if (seh_read_u64(slot + 0xD0, hdr) && hdr > 0x10000ull) {
+        uint32_t hs4 = 0;
+        if (seh_read_u32(static_cast<uintptr_t>(hdr + 16), hs4) && hs4 > 96000u * 40u) {
+            total = hs4;
+        }
+    }
+
+    int st_idx = -1;
+    bool is_merged = false;
+    uint32_t stock_hash = 0;
+
+    if (song >= kSongBase && song < kSongBase + static_cast<uint32_t>(core::kMaxCustomStations)) {
+        st_idx = static_cast<int>(song - kSongBase);
+    } else if (g_merged_count.load(std::memory_order_acquire) > 0 && song <= 0xFFFFu) {
+        PendingMerged cand{};
+        uint64_t now = GetTickCount64();
+        {
+            std::lock_guard lock(g_merged_mutex);
+            for (auto& pm : g_pending_merged) {
+                if (pm.song_id == static_cast<uint16_t>(song) && pm.feed_index >= 0 &&
+                    now >= pm.ts_ms && (now - pm.ts_ms) <= 15000ull) {
+                    cand = pm;
+                    pm.song_id = 0;
+                    pm.feed_index = -1;
+                    break;
+                }
+            }
+        }
+        if (cand.feed_index < 0 || total < 96000u * 95u) return;
+
+        bool already_active = false;
+        {
+            std::lock_guard lock(g_voices_mutex);
+            for (const auto& v : g_voices) {
+                if (v.dec && v.is_merged && v.station == cand.feed_index) {
+                    already_active = true;
+                    break;
+                }
+            }
+        }
+        if (already_active) return;
+
+        int roll = static_cast<int>(next_merge_rand() % 100u);
+        if (roll >= cand.merge_chance) return;
+
+        st_idx = cand.feed_index;
+        is_merged = true;
+        stock_hash = cand.stock_hash;
+    } else {
+        return;
+    }
 
     uint64_t cur_vt = 0;
     if (!seh_read_u64(static_cast<uintptr_t>(dec), cur_vt)) return;
@@ -673,13 +889,9 @@ void hijack_voice_if_ours(void* voice) {
         return;
     }
 
-    uint32_t total = 0;
-    uint64_t hdr = 0;
-    if (seh_read_u64(slot + 0xD0, hdr) && hdr > 0x10000ull) {
-        uint32_t hs4 = 0;
-        if (seh_read_u32(static_cast<uintptr_t>(hdr + 16), hs4) && hs4 > 96000u * 120u) {
-            total = hs4;
-        }
+    if (is_merged && g_merged_event) {
+        g_merged_audible[st_idx].store(false, std::memory_order_release);
+        g_merged_event(st_idx, true);
     }
 
     uint64_t new_vt = reinterpret_cast<uint64_t>(&g_my_dec_vt[1]);
@@ -697,12 +909,13 @@ void hijack_voice_if_ours(void* voice) {
         }
     }
     if (target) {
+        *target = ActiveVoice{};
         target->dec = reinterpret_cast<void*>(dec);
         target->voice = voice;
         target->station = st_idx;
         target->total = total;
-        target->primed = false;
-        target->cursor = 0;
+        target->is_merged = is_merged;
+        target->stock_hash = stock_hash;
     }
 }
 
@@ -762,7 +975,11 @@ bool install(audio::AudioBus* bus, LogFn log) {
 
     g_ring_write = reinterpret_cast<RingWriteFn>(base + kRingWriteRva);
     g_game_alloc = reinterpret_cast<AllocFn>(base + kAllocRva);
+    if (verify_bytes(base + kStoreRva, kStorePro, sizeof(kStorePro))) {
+        g_store_fn = reinterpret_cast<StoreFn>(base + kStoreRva);
+    }
     g_orig_dec_vt_addr = base + kXApuDecVtRva;
+    g_merge_rng.store(static_cast<uint32_t>(GetTickCount64() ^ 0x9E3779B9u) | 1u, std::memory_order_relaxed);
 
     // Copy RTTI slot (vt-8) + vtable entries; g_my_dec_vt[1] becomes the new vtable pointer with dtor[0] and pump[5] hooked.
     if (!seh_read(g_orig_dec_vt_addr - 8, g_my_dec_vt, sizeof(g_my_dec_vt))) {
@@ -803,7 +1020,28 @@ void uninstall() {
     if (g_reader_running.exchange(false, std::memory_order_acq_rel)) {
         if (g_reader_thread.joinable()) g_reader_thread.join();
     }
+    g_merged_count.store(0, std::memory_order_release);
+    g_merged_event = nullptr;
     g_installed.store(false, std::memory_order_release);
+}
+
+void register_merged_bindings(const std::vector<MergedBinding>& bindings, MergedEventFn on_event) {
+    std::lock_guard lock(g_merged_mutex);
+    int n = std::min<int>(static_cast<int>(bindings.size()), core::kMaxCustomStations);
+    for (int i = 0; i < n; ++i) {
+        g_merged_bindings[i] = bindings[i];
+    }
+    g_merged_event = on_event;
+    g_merged_count.store(n, std::memory_order_release);
+}
+
+bool is_merged_audible(int feed_index) noexcept {
+    if (feed_index < 0 || feed_index >= core::kMaxCustomStations) return false;
+    return g_merged_audible[feed_index].load(std::memory_order_acquire);
+}
+
+uint32_t pop_merged_skip_request() noexcept {
+    return g_pending_skip_hash.exchange(0, std::memory_order_acq_rel);
 }
 
 void tick() {

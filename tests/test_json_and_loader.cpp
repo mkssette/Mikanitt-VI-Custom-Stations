@@ -104,9 +104,39 @@ void test_station_loader() {
         "shuffle": false,
         "volume": 0.85,
         "world_genre": "electronic",
-        "world_share": 20
+        "world_share": 20,
+        "bumpers": {
+            "enabled": true,
+            "dir": "bumpers",
+            "every_songs": 1,
+            "volume": 0.9,
+            "hud_title": "Station ID"
+        },
+        "ads": {
+            "enabled": true,
+            "dir": "ads",
+            "use_shared": true,
+            "every_songs": 2,
+            "min_per_break": 1,
+            "max_per_break": 2
+        }
     })");
     write_minimal_wav(root / "stations" / "VocaloidRadio" / "songs" / "Miku - World is Mine.wav");
+    write_minimal_wav(root / "stations" / "VocaloidRadio" / "bumpers" / "id_01.wav");
+    write_minimal_wav(root / "stations" / "VocaloidRadio" / "ads" / "local_ad.wav");
+    write_minimal_wav(root / "ads" / "shared_ad.wav");
+
+    write_file(root / "merges" / "VaultMix" / "metadata.json", R"({
+        "id": "vault-mix",
+        "target_station": "The Vault",
+        "enabled": true,
+        "shuffle": false,
+        "merge_chance": 75,
+        "bumpers": true,
+        "ads": false
+    })");
+    write_minimal_wav(root / "merges" / "VaultMix" / "songs" / "Artist - Merged Track.wav");
+    write_minimal_wav(root / "merges" / "VaultMix" / "bumpers" / "merge_id.wav");
 
     write_file(root / "stations" / "SpotifyMix" / "metadata.json", R"({
         "id": "spotify-mix",
@@ -121,6 +151,7 @@ void test_station_loader() {
     CHECK(report.config.overlay_key == "F9");
     CHECK(std::fabs(report.config.master_boost_db - 2.5f) < 0.001f);
     CHECK(report.local_stations.size() == 1);
+    CHECK(report.merged_stations.size() == 1);
     CHECK(report.streaming_stations.size() == 1);
     CHECK(report.warnings.size() == 1);
 
@@ -135,6 +166,26 @@ void test_station_loader() {
     CHECK(st.tracks.size() == 1);
     CHECK(st.tracks[0].artist == "Miku");
     CHECK(st.tracks[0].title == "World is Mine");
+    CHECK(st.bumpers.enabled);
+    CHECK(st.bumpers.every_songs == 1);
+    CHECK(st.bumpers.hud_title == "Station ID");
+    CHECK(st.bumpers.tracks.size() == 1);
+    CHECK(st.bumpers.tracks[0].title.empty());
+    CHECK(st.ads.enabled);
+    CHECK(st.ads.every_songs == 2);
+    CHECK(st.ads.tracks.size() == 2);
+
+    const auto& mg = report.merged_stations[0];
+    CHECK(mg.is_merge());
+    CHECK(mg.target_station == "The Vault");
+    CHECK(mg.merge_chance == 75);
+    CHECK(mg.tracks.size() == 1);
+    CHECK(mg.bumpers.enabled);
+    CHECK(mg.bumpers.tracks.size() == 1);
+    CHECK(!mg.ads.enabled);
+
+    CHECK(mikavistation::core::write_stock_stations_manifest(root, {{0x12345678u, 0x12345678u, "The Vault"}}));
+    CHECK(std::filesystem::exists(root / "stock_stations.json"));
 
     const auto& sp = report.streaming_stations[0];
     CHECK(sp.source == mikavistation::core::SourceKind::Spotify);

@@ -24,6 +24,13 @@ void keep_genres(const std::vector<core::StationConfig>& stations, LogFn log);
 /** Updates the logo asset key (+0x08) in audRadioAudioEntity's UI table for station index. */
 void update_logo(int index, uint64_t asset_key, LogFn log);
 
+struct StockStation {
+    uintptr_t ptr = 0;
+    uint32_t hash = 0;
+    uint32_t label_hash = 0;
+    bool on_wheel = false;
+};
+
 int injected_count() noexcept;
 uintptr_t station_ptr(int index) noexcept;
 /** Returns the cloned RadioStationSettings pointer (clone + 0x700) for station index, or null. */
@@ -33,5 +40,6 @@ bool station_on_wheel(uintptr_t station_ptr) noexcept;
 uintptr_t station_by_settings(void* settings) noexcept;
 uintptr_t template_station() noexcept;
 int index_of_ptr(uintptr_t station_ptr) noexcept;
+std::vector<StockStation> enumerate_stock_stations();
 
 }

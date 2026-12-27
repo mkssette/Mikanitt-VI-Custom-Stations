@@ -54,6 +54,10 @@ echo       %DEST%\plugins\Mikanitt-VI-Custom-Stations.asi
 echo [2/2] Setting up default station (Kanitt VI Radio)...
 set "RADIO_DIR=%DEST%\VICustomStations\stations\Kanitt-VI-Radio"
 if not exist "%RADIO_DIR%\songs" mkdir "%RADIO_DIR%\songs"
+if not exist "%RADIO_DIR%\bumpers" mkdir "%RADIO_DIR%\bumpers"
+if not exist "%RADIO_DIR%\ads" mkdir "%RADIO_DIR%\ads"
+if not exist "%DEST%\VICustomStations\ads" mkdir "%DEST%\VICustomStations\ads"
+if not exist "%DEST%\VICustomStations\merges" mkdir "%DEST%\VICustomStations\merges"
 
 if not exist "%RADIO_DIR%\metadata.json" (
     if exist "%~dp0default\VICustomStations\stations\Kanitt-VI-Radio\metadata.json" (

@@ -18,6 +18,8 @@ public:
     void set_master_boost_db(float db) noexcept;
     void set_station_gain(int station, float gain) noexcept;
     void set_held(int station, bool held) noexcept;
+    void set_eof(int station, bool eof) noexcept;
+    bool is_eof(int station) const noexcept;
 
     void push_pcm(int station, const int16_t* stereo, size_t frames, unsigned src_rate);
     void flush(int station);

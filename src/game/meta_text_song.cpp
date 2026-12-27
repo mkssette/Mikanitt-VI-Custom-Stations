@@ -64,7 +64,10 @@ uint8_t* g_text_mem = nullptr;
 uint8_t* g_song_mem = nullptr;
 
 std::atomic<int> g_station_count{0};
-std::array<uint32_t, core::kMaxCustomStations> g_station_hashes{};
+std::atomic<int> g_feed_count{0};
+std::array<std::atomic<uint32_t>, core::kMaxCustomStations> g_station_hashes{};
+std::array<std::atomic<bool>, core::kMaxCustomStations> g_is_merged{};
+std::array<std::atomic<bool>, core::kMaxCustomStations> g_merged_override{};
 std::array<std::atomic<uint32_t>, core::kMaxCustomStations> g_song_label{};
 std::array<std::atomic<uint32_t>, core::kMaxCustomStations> g_artist_label{};
 std::array<std::atomic<uint32_t>, core::kMaxCustomStations> g_song_seq{};
@@ -75,6 +78,8 @@ std::array<uint8_t, core::kMaxCustomStations> g_artist_buf_idx{};
 
 std::atomic<uint64_t> g_text_vtable{0};
 std::atomic<int> g_text_kind{0};
+std::atomic<uint32_t> g_main_dict{0};
+std::atomic<bool> g_main_dict_set{false};
 std::atomic<uint64_t> g_wheel_open_ms{0};
 
 std::atomic<uint64_t> g_veh_lo{0};
@@ -148,8 +153,7 @@ void capture_text_format(void* obj_ptr) noexcept {
     g_text_kind.store(kind, std::memory_order_release);
     g_text_vtable.store(sample.vtable, std::memory_order_release);
 
-    int n = g_station_count.load(std::memory_order_acquire);
-    for (int i = 0; i < n; ++i) {
+    for (int i = 0; i < core::kMaxCustomStations; ++i) {
         name_obj(i)->vtable = sample.vtable;
         song_obj(i)->vtable = sample.vtable;
         artist_obj(i)->vtable = sample.vtable;
@@ -162,7 +166,7 @@ void* __fastcall detour_meta(void* store, uint32_t hash, uint32_t type) {
     if (type == kTypeRadioStationSettings && g_meta_mem) {
         int n = g_station_count.load(std::memory_order_acquire);
         for (int i = 0; i < n; ++i) {
-            if (g_station_hashes[i] == hash) {
+            if (g_station_hashes[i].load(std::memory_order_acquire) == hash) {
                 return g_meta_mem + 0x100 + static_cast<size_t>(i) * 0x40u;
             }
         }
@@ -177,9 +181,10 @@ void* __fastcall detour_dict(uint32_t dict, uint32_t hash) {
 
     uint64_t vt = g_text_vtable.load(std::memory_order_acquire);
     if (vt && g_text_mem) {
-        int n = g_station_count.load(std::memory_order_acquire);
-        for (int i = 0; i < n; ++i) {
-            if (g_station_hashes[i] == hash) {
+        int st_cnt = g_station_count.load(std::memory_order_acquire);
+        int feed_cnt = g_feed_count.load(std::memory_order_acquire);
+        for (int i = 0; i < feed_cnt; ++i) {
+            if (i < st_cnt && g_station_hashes[i].load(std::memory_order_acquire) == hash) {
                 return name_obj(i);
             }
             if (g_song_label[i].load(std::memory_order_acquire) == hash) {
@@ -192,8 +197,14 @@ void* __fastcall detour_dict(uint32_t dict, uint32_t hash) {
     }
 
     void* res = g_orig_dict(dict, hash);
-    if (res && !vt) {
-        capture_text_format(res);
+    if (res) {
+        if (!g_main_dict_set.load(std::memory_order_acquire)) {
+            g_main_dict.store(dict, std::memory_order_release);
+            g_main_dict_set.store(true, std::memory_order_release);
+        }
+        if (!vt) {
+            capture_text_format(res);
+        }
     }
     return res;
 }
@@ -209,9 +220,9 @@ uint32_t handle_song_or_artist(int which, const uint64_t* entity) {
         uint32_t st_hash = 0;
         g_station_of(&st_hash, entity);
         if (st_hash != 0) {
-            int n = g_station_count.load(std::memory_order_acquire);
+            int n = g_feed_count.load(std::memory_order_acquire);
             for (int i = 0; i < n; ++i) {
-                if (g_station_hashes[i] == st_hash) {
+                if (g_station_hashes[i].load(std::memory_order_acquire) == st_hash) {
                     match = i;
                     break;
                 }
@@ -230,6 +241,10 @@ uint32_t handle_song_or_artist(int which, const uint64_t* entity) {
     t_in_song_lookup = false;
 
     if (match >= 0 && match < core::kMaxCustomStations) {
+        if (g_is_merged[match].load(std::memory_order_acquire) &&
+            !g_merged_override[match].load(std::memory_order_acquire)) {
+            return orig;
+        }
         uint32_t lbl = which == 0
             ? g_song_label[match].load(std::memory_order_acquire)
             : g_artist_label[match].load(std::memory_order_acquire);
@@ -254,9 +269,12 @@ bool install(const std::vector<core::StationConfig>& stations, LogFn log) {
 
     int count = std::min<int>(static_cast<int>(stations.size()), core::kMaxCustomStations);
     for (int i = 0; i < count; ++i) {
-        g_station_hashes[i] = stations[i].station_hash;
+        g_station_hashes[i].store(stations[i].station_hash, std::memory_order_release);
+        g_is_merged[i].store(false, std::memory_order_release);
+        g_merged_override[i].store(false, std::memory_order_release);
     }
     g_station_count.store(count, std::memory_order_release);
+    g_feed_count.store(count, std::memory_order_release);
 
     if (!g_meta_mem) {
         g_meta_mem = static_cast<uint8_t*>(
@@ -353,6 +371,60 @@ bool install(const std::vector<core::StationConfig>& stations, LogFn log) {
         set_now_playing(i, stations[i].name, "");
     }
     return true;
+}
+
+void register_merged_station(int feed_index, uint32_t stock_station_hash) {
+    if (feed_index < 0 || feed_index >= core::kMaxCustomStations || stock_station_hash == 0) return;
+    g_station_hashes[feed_index].store(stock_station_hash, std::memory_order_release);
+    g_is_merged[feed_index].store(true, std::memory_order_release);
+    g_merged_override[feed_index].store(false, std::memory_order_release);
+    int cur = g_feed_count.load(std::memory_order_acquire);
+    while (feed_index + 1 > cur && !g_feed_count.compare_exchange_weak(cur, feed_index + 1, std::memory_order_acq_rel)) {
+    }
+}
+
+void set_merged_override_active(int feed_index, bool active) noexcept {
+    if (feed_index < 0 || feed_index >= core::kMaxCustomStations) return;
+    g_merged_override[feed_index].store(active, std::memory_order_release);
+}
+
+std::string lookup_game_text(uint32_t label_hash) {
+    if (!g_orig_dict || label_hash == 0) return {};
+
+    uint32_t dicts[2] = {g_main_dict.load(std::memory_order_acquire), 0u};
+    int dict_n = g_main_dict_set.load(std::memory_order_acquire) && dicts[0] != 0u ? 2 : 1;
+    void* obj_ptr = nullptr;
+    for (int d = 0; d < dict_n && !obj_ptr; ++d) {
+        obj_ptr = g_orig_dict(dicts[d], label_hash);
+    }
+    if (!obj_ptr) return {};
+
+    GameTextObj sample{};
+    if (!seh_read(reinterpret_cast<uintptr_t>(obj_ptr), &sample, sizeof(sample))) return {};
+    if (reinterpret_cast<uintptr_t>(sample.ptr) < 0x10000u) return {};
+
+    int kind = g_text_kind.load(std::memory_order_acquire);
+    uint8_t raw[256]{};
+    if (!seh_read(reinterpret_cast<uintptr_t>(sample.ptr), raw, sizeof(raw))) return {};
+    if (kind == 0) {
+        kind = (raw[0] != 0 && raw[1] == 0 && raw[2] != 0 && raw[3] == 0) ? 2 : 1;
+    }
+
+    if (kind == 2) {
+        std::wstring ws;
+        ws.reserve(64);
+        for (size_t i = 0; i + 1 < sizeof(raw); i += 2) {
+            wchar_t ch = 0;
+            std::memcpy(&ch, raw + i, 2);
+            if (ch == 0) break;
+            ws.push_back(ch);
+        }
+        return core::wide_to_utf8(ws);
+    }
+
+    size_t len = 0;
+    while (len < sizeof(raw) && raw[len] != 0) ++len;
+    return std::string(reinterpret_cast<const char*>(raw), len);
 }
 
 void set_station_name(int index, std::string_view name) {

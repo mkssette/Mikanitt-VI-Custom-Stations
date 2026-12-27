@@ -8,5 +8,26 @@
   "world_genre": "none",
   "world_share": 0,
   "logo": "logo.png",
-  "songs_dir": "songs"
+  "songs_dir": "songs",
+  "bumpers": {
+    "enabled": true,
+    "dir": "bumpers",
+    "every_songs": 2,
+    "shuffle": true,
+    "volume": 1.0,
+    "hud_title": "",
+    "hud_artist": ""
+  },
+  "ads": {
+    "enabled": true,
+    "dir": "ads",
+    "use_shared": true,
+    "every_songs": 4,
+    "min_per_break": 1,
+    "max_per_break": 2,
+    "shuffle": true,
+    "volume": 1.0,
+    "hud_title": "",
+    "hud_artist": ""
+  }
 }

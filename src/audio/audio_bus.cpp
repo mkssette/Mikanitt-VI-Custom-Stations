@@ -48,6 +48,7 @@ struct StationRing {
     std::atomic<uint64_t> active_cursor{0};
     std::atomic<bool> reader_active{false};
     std::atomic<bool> held{false};
+    std::atomic<bool> eof{false};
     std::atomic<float> gain{1.0f};
     std::atomic<uint64_t> last_heard_ms{0};
 
@@ -91,6 +92,7 @@ void AudioBus::reset_all() {
         ring.active_cursor.store(0, std::memory_order_release);
         ring.reader_active.store(false, std::memory_order_release);
         ring.held.store(false, std::memory_order_release);
+        ring.eof.store(false, std::memory_order_release);
         ring.last_heard_ms.store(0, std::memory_order_release);
         ring.reset_resampler();
     }
@@ -109,6 +111,16 @@ void AudioBus::set_station_gain(int station, float gain) noexcept {
 void AudioBus::set_held(int station, bool held) noexcept {
     if (station < 0 || station >= core::kMaxCustomStations) return;
     impl_->rings[station].held.store(held, std::memory_order_release);
+}
+
+void AudioBus::set_eof(int station, bool eof) noexcept {
+    if (station < 0 || station >= core::kMaxCustomStations) return;
+    impl_->rings[station].eof.store(eof, std::memory_order_release);
+}
+
+bool AudioBus::is_eof(int station) const noexcept {
+    if (station < 0 || station >= core::kMaxCustomStations) return false;
+    return impl_->rings[station].eof.load(std::memory_order_acquire);
 }
 
 void AudioBus::push_pcm(int station, const int16_t* stereo, size_t frames, unsigned src_rate) {
@@ -181,6 +193,7 @@ void AudioBus::flush(int station) {
     std::lock_guard lock(ring.mutex);
     uint64_t wp = ring.write_pos.load(std::memory_order_acquire);
     ring.valid_start.store(wp, std::memory_order_release);
+    ring.eof.store(false, std::memory_order_release);
     ring.reset_resampler();
 }
 

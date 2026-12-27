@@ -3,11 +3,13 @@
 #include "audio/radio_manager.hpp"
 #include "core/tag_reader.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <thread>
 #include <vector>
 
 #define CHECK(expr)                                                                        \
@@ -156,11 +158,115 @@ void test_radio_clock_and_controls() {
     std::filesystem::remove_all(root, ec);
 }
 
+void test_bumpers_ads_and_merge_playback() {
+    CHECK(mikavistation::audio::init_decoders());
+    std::filesystem::path root = std::filesystem::temp_directory_path() / "mika_test_bumpers_merge";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+
+    std::filesystem::path radio_dir = root / "stations" / "BreakFM";
+    std::filesystem::create_directories(radio_dir / "songs");
+    std::filesystem::create_directories(radio_dir / "bumpers");
+    std::filesystem::create_directories(radio_dir / "ads");
+    {
+        std::ofstream mf(radio_dir / "metadata.json", std::ios::binary | std::ios::trunc);
+        mf << R"({
+            "id": "break-fm",
+            "name": "Break FM",
+            "source": "local",
+            "shuffle": false,
+            "volume": 1.0,
+            "bumpers": { "enabled": true, "dir": "bumpers", "every_songs": 1, "shuffle": false, "hud_title": "Break ID" },
+            "ads": { "enabled": true, "dir": "ads", "use_shared": false, "every_songs": 2, "min_per_break": 1, "max_per_break": 1, "shuffle": false, "hud_title": "Ad Spot" }
+        })";
+    }
+    write_sine_wav(radio_dir / "songs" / "01 - One.wav", 48000, 0.05);
+    write_sine_wav(radio_dir / "songs" / "02 - Two.wav", 48000, 0.05);
+    write_sine_wav(radio_dir / "bumpers" / "b1.wav", 48000, 0.05);
+    write_sine_wav(radio_dir / "ads" / "a1.wav", 48000, 0.05);
+
+    std::filesystem::path merge_dir = root / "merges" / "BaseMerge";
+    std::filesystem::create_directories(merge_dir / "songs");
+    {
+        std::ofstream mf(merge_dir / "metadata.json", std::ios::binary | std::ios::trunc);
+        mf << R"({
+            "id": "base-merge",
+            "target_station": "The Vault",
+            "shuffle": false,
+            "merge_chance": 100,
+            "bumpers": false,
+            "ads": false
+        })";
+    }
+    write_sine_wav(merge_dir / "songs" / "Band - Custom Cut.wav", 48000, 0.05);
+
+    mikavistation::audio::AudioBus bus;
+    mikavistation::audio::RadioManager mgr(bus);
+    CHECK(mgr.initialize(root));
+    CHECK(mgr.station_count() == 1);
+    CHECK(mgr.merged_count() == 1);
+    CHECK(mgr.total_feed_count() == 2);
+
+    mgr.bind_merged_station(0, 0xCAFEBABEu);
+    CHECK(mgr.find_by_hash(0xCAFEBABEu) == 1);
+
+    mgr.set_active_player_station(0);
+    mgr.start_worker();
+
+    bool saw_bumper = false;
+    bool saw_ad = false;
+    uint64_t cur0 = 0;
+    int16_t sink[2048 * 2]{};
+    for (int iter = 0; iter < 80; ++iter) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        bus.peek(0, &cur0, sink, 2048);
+        bus.set_reader_cursor(0, cur0, true);
+        auto snap = mgr.snapshot(0);
+        if (snap.segment_kind == mikavistation::audio::SegmentKind::Bumper) {
+            CHECK(snap.is_interstitial);
+            CHECK(snap.current_title == "Break ID");
+            saw_bumper = true;
+        }
+        if (snap.segment_kind == mikavistation::audio::SegmentKind::Ad) {
+            CHECK(snap.is_interstitial);
+            CHECK(snap.current_title == "Ad Spot");
+            saw_ad = true;
+        }
+        if (saw_bumper && saw_ad) break;
+    }
+    CHECK(saw_bumper);
+    CHECK(saw_ad);
+
+    mgr.trigger_merged_slot(1);
+    bool reached_eof = false;
+    for (int iter = 0; iter < 60; ++iter) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if (bus.is_eof(1)) {
+            reached_eof = true;
+            break;
+        }
+    }
+    CHECK(reached_eof);
+    CHECK(bus.written_frames(1) >= 2000);
+    auto msnap = mgr.snapshot(1);
+    CHECK(msnap.is_merge);
+    CHECK(msnap.current_title == "Custom Cut");
+    CHECK(msnap.current_artist == "Band");
+
+    mgr.end_merged_slot(1);
+    CHECK(!bus.is_eof(1));
+
+    mgr.stop_worker();
+    mikavistation::audio::shutdown_decoders();
+    std::filesystem::remove_all(root, ec);
+}
+
 }
 
 int main() {
     test_decoder_and_bus();
     test_radio_clock_and_controls();
+    test_bumpers_ads_and_merge_playback();
     std::printf("test_audio_pipeline: OK\n");
     return 0;
 }
