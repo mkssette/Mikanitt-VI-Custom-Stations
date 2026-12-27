@@ -1,0 +1,12 @@
+{
+  "id": "kanitt_vi_radio",
+  "name": "Kanitt VI Radio",
+  "source": "local",
+  "enabled": true,
+  "shuffle": true,
+  "volume": 1.0,
+  "world_genre": "none",
+  "world_share": 0,
+  "logo": "logo.png",
+  "songs_dir": "songs"
+}

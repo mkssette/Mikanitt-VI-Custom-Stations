@@ -1,0 +1,7 @@
+build/
+release/
+.vs/
+*.user
+*.pdb
+*.ilk
+.env
