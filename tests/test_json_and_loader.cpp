@@ -197,11 +197,29 @@ void test_station_loader() {
     std::filesystem::remove_all(root, ec);
 }
 
+void test_default_station_bootstrap() {
+    std::filesystem::path root = std::filesystem::temp_directory_path() / "mika_test_bootstrap";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+
+    auto report = mikavistation::core::load_all_stations(root);
+    CHECK(report.local_stations.size() == 1);
+    CHECK(report.local_stations[0].id == "kanitt_vi_radio");
+    CHECK(report.local_stations[0].name == "Kanitt VI Radio");
+    CHECK(std::filesystem::exists(root / "stations" / "Kanitt-VI-Radio" / "metadata.json"));
+    CHECK(std::filesystem::is_directory(root / "stations" / "Kanitt-VI-Radio" / "songs"));
+    CHECK(std::filesystem::is_directory(root / "stations" / "Kanitt-VI-Radio" / "bumpers"));
+    CHECK(std::filesystem::is_directory(root / "stations" / "Kanitt-VI-Radio" / "ads"));
+
+    std::filesystem::remove_all(root, ec);
+}
+
 }
 
 int main() {
     test_json_parser();
     test_station_loader();
+    test_default_station_bootstrap();
     std::printf("test_json_and_loader: OK\n");
     return 0;
 }

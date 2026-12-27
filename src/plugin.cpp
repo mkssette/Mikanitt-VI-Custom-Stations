@@ -404,7 +404,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
     info->abi_major = VISE_ABI_MAJOR;
     info->abi_minor = std::min<uint16_t>(host->abi_minor, VISE_ABI_MINOR);
     info->name = vise::view("Mikanitt-VI-Custom-Stations");
-    info->version = vise::view("0.1.0");
+    info->version = vise::view("1.0.0");
     info->author = vise::view("Mikanitt");
 
     g_host = host;

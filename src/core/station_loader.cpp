@@ -396,6 +396,57 @@ std::filesystem::path resolve_data_root(const std::filesystem::path& module_path
     return parent / "VICustomStations";
 }
 
+void bootstrap_default_station(const std::filesystem::path& radios_dir) {
+    std::error_code ec;
+    std::filesystem::path st_dir = radios_dir / "Kanitt-VI-Radio";
+    std::filesystem::create_directories(st_dir / "songs", ec);
+    std::filesystem::create_directories(st_dir / "bumpers", ec);
+    std::filesystem::create_directories(st_dir / "ads", ec);
+
+    std::filesystem::path meta_path = st_dir / "metadata.json";
+    if (std::filesystem::exists(meta_path, ec)) return;
+
+    constexpr std::string_view kDefaultMeta =
+        "{\n"
+        "  \"id\": \"kanitt_vi_radio\",\n"
+        "  \"name\": \"Kanitt VI Radio\",\n"
+        "  \"source\": \"local\",\n"
+        "  \"enabled\": true,\n"
+        "  \"shuffle\": true,\n"
+        "  \"volume\": 1.0,\n"
+        "  \"world_genre\": \"none\",\n"
+        "  \"world_share\": 0,\n"
+        "  \"logo\": \"logo.png\",\n"
+        "  \"songs_dir\": \"songs\",\n"
+        "  \"bumpers\": {\n"
+        "    \"enabled\": true,\n"
+        "    \"dir\": \"bumpers\",\n"
+        "    \"every_songs\": 2,\n"
+        "    \"shuffle\": true,\n"
+        "    \"volume\": 1.0,\n"
+        "    \"hud_title\": \"\",\n"
+        "    \"hud_artist\": \"\"\n"
+        "  },\n"
+        "  \"ads\": {\n"
+        "    \"enabled\": true,\n"
+        "    \"dir\": \"ads\",\n"
+        "    \"use_shared\": true,\n"
+        "    \"every_songs\": 4,\n"
+        "    \"min_per_break\": 1,\n"
+        "    \"max_per_break\": 2,\n"
+        "    \"shuffle\": true,\n"
+        "    \"volume\": 1.0,\n"
+        "    \"hud_title\": \"\",\n"
+        "    \"hud_artist\": \"\"\n"
+        "  }\n"
+        "}\n";
+
+    std::ofstream f(meta_path, std::ios::binary | std::ios::trunc);
+    if (f) {
+        f.write(kDefaultMeta.data(), static_cast<std::streamsize>(kDefaultMeta.size()));
+    }
+}
+
 LoadReport load_all_stations(const std::filesystem::path& data_root) {
     LoadReport report;
     std::error_code ec;
@@ -421,11 +472,18 @@ LoadReport load_all_stations(const std::filesystem::path& data_root) {
         return dirs;
     };
 
+    std::vector<std::filesystem::path> station_dirs = list_subdirs(radios_dir);
+    std::vector<std::filesystem::path> merge_dirs = list_subdirs(merges_dir);
+    if (station_dirs.empty() && merge_dirs.empty()) {
+        bootstrap_default_station(radios_dir);
+        station_dirs = list_subdirs(radios_dir);
+    }
+
     std::unordered_set<uint32_t> used_hashes;
-    for (const auto& dir : list_subdirs(radios_dir)) {
+    for (const auto& dir : station_dirs) {
         parse_station_folder(dir, false, shared_ads, used_hashes, report);
     }
-    for (const auto& dir : list_subdirs(merges_dir)) {
+    for (const auto& dir : merge_dirs) {
         parse_station_folder(dir, true, shared_ads, used_hashes, report);
     }
 

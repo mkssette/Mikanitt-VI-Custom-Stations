@@ -16,13 +16,13 @@ Supported audio formats: `.mp3`, `.wav`, `.flac`, `.ogg`, `.m4a`, `.aac`, `.mp4`
 
 ## Installation
 
-1. Extract the release archive directly into your launcher's VISE folder (the directory containing `vise_core.dll` and `plugins\`).
-2. Confirm that `Mikanitt-VI-Custom-Stations.asi` is inside `plugins\` and `VICustomStations\stations\Kanitt-VI-Radio\` exists next to `plugins\`.
+- **VISE Manager**: install the archive through VISE Manager, then launch the game once so the plugin automatically creates `VICustomStations\stations\Kanitt-VI-Radio\`.
+- **Manual**: extract the archive directly into your launcher's VISE folder (the directory containing `vise_core.dll` and `plugins\`).
 
 ## Quick Start
 
 1. Place audio files in `VICustomStations\stations\Kanitt-VI-Radio\songs\`.
-2. Optional: replace `logo.png` in `Kanitt-VI-Radio\` with a custom PNG icon (otherwise the embedded default logo is used).
+2. Optional: add or replace `logo.png` in `Kanitt-VI-Radio\` with a custom PNG icon (otherwise the embedded default logo is used).
 3. Launch GTA VI through Tequila / Tequila Native or VODKA, enter a vehicle, and select `Kanitt VI Radio` on the radio wheel.
 
 Track titles and artists are read from file tags, or parsed from filenames formatted as `Artist - Title.ext`.
